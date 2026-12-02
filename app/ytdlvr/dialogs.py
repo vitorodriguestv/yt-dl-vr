@@ -98,7 +98,9 @@ class Dialog(tk.Toplevel):
         self.withdraw()
         self.title(title)
         self.configure(bg=theme.BG)
-        self.transient(parent)
+        # On Windows a transient window of a hidden parent stays hidden too.
+        if parent.winfo_viewable():
+            self.transient(parent)
         self.result = None
         self.body = ttk.Frame(self, padding=14)
         self.body.pack(fill="both", expand=True)
@@ -116,6 +118,10 @@ class Dialog(tk.Toplevel):
         y = py + max(0, (ph - h) // 3) if ph > 1 else 150
         self.geometry(f"{w}x{h}+{x}+{y}")
         self.deiconify()
+        self.lift()
+        self.attributes("-topmost", True)
+        self.after(400, lambda: self.attributes("-topmost", False))
+        self.focus_force()
         theme.dark_titlebar(self)
         self.grab_set()
         self.wait_window()
