@@ -1,5 +1,6 @@
 """Builds yt-dlp / youtube-dl commands, runs them and reads their output."""
 import json
+import locale
 import os
 import re
 import shlex
@@ -53,6 +54,20 @@ def looks_like_playlist(url):
             or "/c/" in u or "/user/" in u)
 
 
+def decode(raw):
+    """Text from a tool. UTF-8 first; if that fails, the Windows code page
+    (so "ç" and "ã" never turn into "�")."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        for enc in (locale.getpreferredencoding(False), "cp1252"):
+            try:
+                return raw.decode(enc or "cp1252")
+            except (UnicodeDecodeError, LookupError):
+                pass
+        return raw.decode("utf-8", "replace")
+
+
 def child_env():
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
@@ -61,7 +76,7 @@ def child_env():
 
 
 def _common(settings, engine):
-    args = []
+    args = ["--encoding", "utf-8"]  # file names and titles with accents
     if engine == "yt-dlp":
         args.append("--ignore-config")
         b = settings.get("cookies_browser", "none")
@@ -112,6 +127,27 @@ def format_spec(item, o, engine):
     return f"bestvideo[height<={q}]+bestaudio/best[height<={q}]"
 
 
+def format_args(item, o, engine, notes=None):
+    """The -f / -S part of the command (what quality and codec gets picked)."""
+    ytdlp = engine == "yt-dlp"
+    if o["mode"] == "audio":
+        return ["-f", item.get("format") or ("ba/b" if ytdlp else "bestaudio/best")]
+    if o["mode"] != "video":
+        return []
+    args = ["-f", format_spec(item, o, engine)]
+    sort = []
+    if o.get("vcodec", "any") != "any":
+        sort.append({"h264": "vcodec:h264", "vp9": "vcodec:vp9", "av1": "vcodec:av01"}[o["vcodec"]])
+    if o.get("container") == "mp4":
+        sort.append("ext:mp4:m4a")
+    if sort:
+        if ytdlp:
+            args += ["-S", ",".join(["res"] + sort)]
+        elif notes is not None:
+            notes.append("codec preference")
+    return args
+
+
 def build_command(item, settings):
     """Return (cmd list, list of notes about ignored options)."""
     engine = settings.get("engine", "yt-dlp")
@@ -140,6 +176,8 @@ def build_command(item, settings):
     else:
         cmd += ["-o", os.path.join(out_dir, template.replace("%(playlist_title|playlist)s", "%(playlist)s"))]
     cmd += ["--retries", str(settings.get("retries", 10)), "--continue"]
+    if item.get("force") and ytdlp:
+        cmd.append("--force-overwrites")  # "Download again": replace the file that is already there
     if settings.get("rate_limit"):
         cmd += ["-r", settings["rate_limit"]]
 
@@ -152,17 +190,7 @@ def build_command(item, settings):
         cmd.append("--no-playlist")
 
     if mode == "video":
-        cmd += ["-f", format_spec(item, o, engine)]
-        sort = []
-        if o.get("vcodec", "any") != "any":
-            sort.append({"h264": "vcodec:h264", "vp9": "vcodec:vp9", "av1": "vcodec:av01"}[o["vcodec"]])
-        if o.get("container") == "mp4":
-            sort.append("ext:mp4:m4a")
-        if sort:
-            if ytdlp:
-                cmd += ["-S", ",".join(["res"] + sort)]
-            else:
-                notes.append("codec preference")
+        cmd += format_args(item, o, engine, notes)
         if o.get("container", "any") != "any":
             cmd += ["--merge-output-format", o["container"]]
             if ytdlp and o["container"] in ("mp4", "mkv"):
@@ -170,7 +198,7 @@ def build_command(item, settings):
         if o.get("keep_av"):
             cmd.append("-k")
     elif mode == "audio":
-        cmd += ["-f", item.get("format") or ("ba/b" if ytdlp else "bestaudio/best"), "-x"]
+        cmd += format_args(item, o, engine, notes) + ["-x"]
         if o.get("audio_format", "best") != "best":
             cmd += ["--audio-format", o["audio_format"]]
         cmd += ["--audio-quality", str(o.get("audio_quality", "0"))]
@@ -239,8 +267,8 @@ def analyze(url, settings, playlist_end=None, timeout=180):
                            creationflags=NO_WINDOW)
     except subprocess.TimeoutExpired:
         raise RuntimeError("Timed out while reading the link.")
-    out = p.stdout.decode("utf-8", "replace")
-    err = p.stderr.decode("utf-8", "replace")
+    out = decode(p.stdout)
+    err = decode(p.stderr)
     if p.returncode != 0 or not out.strip():
         msg = "\n".join(l for l in err.splitlines() if "ERROR" in l) or err.strip() or "Unknown error"
         raise RuntimeError(msg)
@@ -367,7 +395,7 @@ class Job:
             self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                          env=child_env(), creationflags=NO_WINDOW)
             for raw in self.proc.stdout:
-                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                line = decode(raw).rstrip("\r\n")
                 if not line:
                     continue
                 if line.startswith("ERROR"):
@@ -416,7 +444,7 @@ def tool_version(engine="yt-dlp"):
         return "not installed"
     try:
         p = subprocess.run([t, "--version"], capture_output=True, timeout=30, creationflags=NO_WINDOW)
-        return p.stdout.decode("utf-8", "replace").strip() or "unknown"
+        return decode(p.stdout).strip() or "unknown"
     except Exception:  # noqa: BLE001
         return "unknown"
 
@@ -432,18 +460,46 @@ def preview_filename(info, item, settings):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(info, f)
-        cmd = [tool, "--ignore-config", "--load-info-json", tmp, "--print", "filename",
+        cmd = [tool, "--ignore-config", "--encoding", "utf-8", "--load-info-json", tmp, "--print", "filename",
                "-o", output_template(item, o), "-P", settings["download_dir"]]
         if o["mode"] == "audio" and o.get("audio_format", "best") != "best":
             cmd += ["-f", "ba/b"]
         p = subprocess.run(cmd, capture_output=True, timeout=30, env=child_env(), creationflags=NO_WINDOW)
-        name = p.stdout.decode("utf-8", "replace").strip().splitlines()
+        name = decode(p.stdout).strip().splitlines()
         if name and o["mode"] == "audio" and o.get("audio_format", "best") not in ("best", ""):
             base = os.path.splitext(name[-1])[0]
             return base + "." + o["audio_format"].replace("vorbis", "ogg").replace("aac", "m4a")
         return name[-1] if name else None
     except Exception:  # noqa: BLE001
         return None
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def auto_format_ids(info, options, settings):
+    """Ask yt-dlp which formats it would pick with the current Options.
+    Returns a list of format ids (e.g. ["137", "140"]) or []."""
+    tool = tool_path("yt-dlp")
+    if not tool or not info or is_playlist_info(info) or settings.get("engine", "yt-dlp") != "yt-dlp":
+        return []
+    import tempfile
+    args = format_args({}, options, "yt-dlp")
+    if not args:
+        return []
+    fd, tmp = tempfile.mkstemp(suffix=".info.json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(info, f)
+        cmd = [tool, "--ignore-config", "--no-warnings", "--load-info-json", tmp, "--simulate",
+               "--print", "format_id"] + args
+        p = subprocess.run(cmd, capture_output=True, timeout=60, env=child_env(), creationflags=NO_WINDOW)
+        lines = decode(p.stdout).strip().splitlines()
+        return lines[-1].strip().split("+") if lines else []
+    except Exception:  # noqa: BLE001
+        return []
     finally:
         try:
             os.remove(tmp)
