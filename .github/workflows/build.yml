@@ -1,0 +1,81 @@
+name: Build yt-dl-vr
+
+# Runs when app files change, or by hand from the Actions tab ("Run workflow").
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "app/**"
+      - "assets/**"
+      - ".github/workflows/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools
+        run: python -m pip install --upgrade pip pyinstaller tkinterdnd2 pillow
+
+      - name: Draw the icon
+        shell: pwsh
+        run: |
+          $py = @'
+          import sys
+          from PIL import Image, ImageDraw
+          S = 1024
+          grad = Image.new("RGBA", (S, S))
+          gd = ImageDraw.Draw(grad)
+          for y in range(S):
+              t = y / S
+              gd.line([(0, y), (S, y)], fill=(int(139*(1-t)+67*t), int(92*(1-t)+56*t), int(246*(1-t)+202*t), 255))
+          mask = Image.new("L", (S, S), 0)
+          ImageDraw.Draw(mask).rounded_rectangle([40, 40, S-40, S-40], radius=230, fill=255)
+          img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+          img.paste(grad, (0, 0), mask)
+          d = ImageDraw.Draw(img)
+          W = (255, 255, 255, 255)
+          d.rounded_rectangle([452, 200, 572, 560], radius=40, fill=W)
+          d.polygon([(300, 500), (724, 500), (512, 720)], fill=W)
+          d.rounded_rectangle([250, 650, 330, 830], radius=38, fill=W)
+          d.rounded_rectangle([694, 650, 774, 830], radius=38, fill=W)
+          d.rounded_rectangle([250, 760, 774, 830], radius=35, fill=W)
+          img.resize((256, 256), Image.LANCZOS).save("assets/icon.png")
+          img.save("assets/icon.ico", sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
+          '@
+          $lines = $py -split "`n" | ForEach-Object { if ($_.StartsWith("          ")) { $_.Substring(10) } else { $_ } }
+          $lines -join "`n" | Out-File -Encoding utf8 make_icon.py
+          python make_icon.py
+
+      - name: Set version
+        shell: pwsh
+        run: |
+          $v = "{0}.{1}" -f (Get-Date -Format "yyyy.MM.dd"), $env:GITHUB_RUN_NUMBER
+          "VERSION = `"$v`"`nREPO = `"$env:GITHUB_REPOSITORY`"`n" | Out-File -Encoding utf8 app/ytdlvr/_build.py
+          "VERSION=$v" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Build yt-dl-vr.exe
+        run: >
+          python -m PyInstaller --noconfirm --onefile --windowed
+          --name yt-dl-vr --icon assets/icon.ico
+          --add-data "assets;assets"
+          --collect-all tkinterdnd2
+          --paths app app/launcher.py
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "v$env:VERSION" dist/yt-dl-vr.exe
+          --title "yt-dl-vr $env:VERSION"
+          --notes "Automatic build. Download yt-dl-vr.exe below. Installed copies update themselves at their next start."
