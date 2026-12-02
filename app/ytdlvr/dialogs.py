@@ -110,12 +110,16 @@ class Dialog(tk.Toplevel):
 
     def show(self):
         self.update_idletasks()
-        w = self._size[0]
-        h = self._size[1] or self.winfo_reqheight()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = min(max(theme.px(self._size[0]), self.winfo_reqwidth()), int(sw * 0.92))
+        h = min(theme.px(self._size[1]) if self._size[1] else self.winfo_reqheight(), int(sh * 0.88))
         px, py = self.master.winfo_rootx(), self.master.winfo_rooty()
         pw, ph = self.master.winfo_width(), self.master.winfo_height()
-        x = px + max(0, (pw - w) // 2) if pw > 1 else 200
-        y = py + max(0, (ph - h) // 3) if ph > 1 else 150
+        if pw > 1 and self.master.winfo_viewable():
+            x = px + max(0, (pw - w) // 2)
+            y = py + max(0, (ph - h) // 3)
+        else:  # no visible parent (first run): centre on the screen
+            x, y = max(0, (sw - w) // 2), max(0, (sh - h) // 3)
         self.geometry(f"{w}x{h}+{x}+{y}")
         self.deiconify()
         self.lift()
@@ -163,7 +167,7 @@ class PickDialog(Dialog):
 
     def __init__(self, parent, title, intro, rows, headings, widths, ok_text="Add to queue", checked=True):
         super().__init__(parent, title, width=900, height=560)
-        ttk.Label(self.body, text=intro, wraplength=850).pack(anchor="w", pady=(0, 8))
+        ttk.Label(self.body, text=intro, wraplength=theme.px(850)).pack(anchor="w", pady=(0, 8))
         self.list = CheckList(self.body, [f"c{i}" for i in range(len(headings))], headings, widths, height=14)
         self.list.pack(fill="both", expand=True)
         self.list.set_rows(rows, checked=checked)
@@ -191,13 +195,13 @@ class ProgressDialog(tk.Toplevel):
         f.pack(fill="both", expand=True)
         self.label = ttk.Label(f, text="Starting…", width=60)
         self.label.pack(anchor="w")
-        self.bar = ttk.Progressbar(f, length=440, maximum=100)
+        self.bar = ttk.Progressbar(f, length=theme.px(440), maximum=100)
         self.bar.pack(fill="x", pady=10)
         self.detail = ttk.Label(f, text="", style="Muted.TLabel")
         self.detail.pack(anchor="w")
         self.update_idletasks()
-        x = parent.winfo_rootx() + 120
-        y = parent.winfo_rooty() + 120
+        x = parent.winfo_rootx() + theme.px(120)
+        y = parent.winfo_rooty() + theme.px(120)
         self.geometry(f"+{x}+{y}")
         theme.dark_titlebar(self)
 
@@ -217,38 +221,50 @@ class ProgressDialog(tk.Toplevel):
 class SetupDialog(Dialog):
     """First-run setup: where to keep the app and where to save downloads."""
 
+    FOLDER = "yt-dl-vr"
+
     def __init__(self, parent, app_folder, download_dir, is_win):
-        super().__init__(parent, "Welcome to yt-dl-vr", width=640)
+        super().__init__(parent, "Welcome to yt-dl-vr", width=860)
         if paths.FROZEN and paths.IS_WIN:
             # Per-user programs folder: never needs administrator rights.
             base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-            app_folder = os.path.join(base, "Programs", "yt-dl-vr")
+            app_folder = os.path.join(base, "Programs", self.FOLDER)
         ttk.Label(self.body, text="Welcome to yt-dl-vr", style="Title.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
-        ttk.Label(self.body, wraplength=600, style="Muted.TLabel", text=(
+        intro = ttk.Label(self.body, style="Muted.TLabel", wraplength=theme.px(820), text=(
             "Choose a folder for the app. yt-dl-vr copies itself there and keeps all its files "
             "inside it: yt-dlp, ffmpeg, settings, queue and history. Nothing is installed elsewhere. "
-            "The tools are downloaded on first start (about 170 MB).")).grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 12))
+            "The tools are downloaded on first start (about 170 MB)."))
+        intro.grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 12))
+        # Wrap the text at the window's width, whatever it is.
+        self.body.bind("<Configure>", lambda e: intro.configure(wraplength=max(200, e.width - theme.px(30))))
         self.app_var = tk.StringVar(value=app_folder)
         self.dl_var = tk.StringVar(value=download_dir)
         self.desk_var = tk.BooleanVar(value=True)
         self.start_var = tk.BooleanVar(value=True)
-        for r, (label, var) in enumerate((("App folder", self.app_var), ("Save downloads to", self.dl_var)), start=2):
+        for r, (label, var, sub) in enumerate((("App folder", self.app_var, True),
+                                               ("Save downloads to", self.dl_var, False)), start=2):
             ttk.Label(self.body, text=label).grid(row=r, column=0, sticky="w", pady=4)
-            ttk.Entry(self.body, textvariable=var, width=60).grid(row=r, column=1, sticky="ew", padx=6)
-            ttk.Button(self.body, text="Browse…", command=lambda v=var: self._browse(v)).grid(row=r, column=2)
+            ttk.Entry(self.body, textvariable=var, width=70).grid(row=r, column=1, sticky="ew", padx=6)
+            ttk.Button(self.body, text="Browse…", command=lambda v=var, s=sub: self._browse(v, s)).grid(row=r, column=2)
+        ttk.Label(self.body, style="Muted.TLabel",
+                  text=f"A “{self.FOLDER}” folder is added to the folder you pick. You can change the name here."
+                  ).grid(row=4, column=1, sticky="w", padx=6)
         if is_win:
-            ttk.Checkbutton(self.body, text="Desktop shortcut", variable=self.desk_var).grid(row=4, column=1, sticky="w", pady=(8, 0))
-            ttk.Checkbutton(self.body, text="Start menu shortcut", variable=self.start_var).grid(row=5, column=1, sticky="w")
+            ttk.Checkbutton(self.body, text="Desktop shortcut", variable=self.desk_var).grid(row=5, column=1, sticky="w", pady=(8, 0))
+            ttk.Checkbutton(self.body, text="Start menu shortcut", variable=self.start_var).grid(row=6, column=1, sticky="w")
         self.body.columnconfigure(1, weight=1)
         bar = ttk.Frame(self.body)
-        bar.grid(row=6, column=0, columnspan=3, sticky="e", pady=(14, 0))
+        bar.grid(row=7, column=0, columnspan=3, sticky="e", pady=(14, 0))
         ttk.Button(bar, text="Cancel", command=self.cancel).pack(side="right")
         ttk.Button(bar, text="Install here", style="Accent.TButton", command=self.ok).pack(side="right", padx=6)
 
-    def _browse(self, var):
+    def _browse(self, var, add_folder=False):
         d = filedialog.askdirectory(parent=self, initialdir=var.get() if os.path.isdir(var.get()) else None)
         if d:
-            var.set(os.path.normpath(d))
+            d = os.path.normpath(d)
+            if add_folder and os.path.basename(d).lower() != self.FOLDER:
+                d = os.path.join(d, self.FOLDER)  # the app gets its own folder by default
+            var.set(d)
 
     @staticmethod
     def _writable(folder):
@@ -264,9 +280,20 @@ class SetupDialog(Dialog):
 
     def ok(self):
         app = os.path.normpath(self.app_var.get().strip())
-        if os.path.basename(app).lower() != "yt-dl-vr":
-            app = os.path.join(app, "yt-dl-vr")  # always its own folder
         dl = os.path.normpath(self.dl_var.get().strip())
+        if not app or app == ".":
+            return
+        # The user may rename the folder; only warn when it already holds other things.
+        try:
+            other = [n for n in os.listdir(app) if n.lower() not in (
+                "bin", "data", paths.EXE_NAME.lower(), "yt-dl-vr.new.exe", "yt-dl-vr.old.exe", "desktop.ini")]
+        except OSError:
+            other = []
+        if other and not messagebox.askyesno(
+                "yt-dl-vr", f"This folder already has other files in it:\n{app}\n\n"
+                "yt-dl-vr will add its own files (bin, data, yt-dl-vr.exe) there.\n"
+                f"Install here anyway? Choose No to go back and add \\{self.FOLDER} to the path.", parent=self):
+            return
         for label, folder in (("app folder", app), ("downloads folder", dl)):
             if not self._writable(folder):
                 messagebox.showwarning(

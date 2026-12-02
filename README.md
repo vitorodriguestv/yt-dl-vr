@@ -31,7 +31,7 @@ You can delete the file you downloaded.
 **More:**
 - **Pick the quality, or pick videos from a playlist:** click **Analyze link** first.
 - **All settings** are on the **Options** tab.
-- **Your downloads** are on the **Queue** tab. Right-click a download to pause it, retry it or open it.
+- **Your downloads** are on the **Queue** tab. Right-click a download to pause it, retry it, download it again or open it.
 - **Follow a channel:** on the **Watched** tab, click **Add…**. New videos are offered when the app starts.
 
 The app updates itself when it starts.

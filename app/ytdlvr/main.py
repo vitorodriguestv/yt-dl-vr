@@ -88,6 +88,7 @@ class App(BaseTk):
         self.presets = store.load_presets()
         self.items = store.load_json(paths.QUEUE_FILE, [])
         self.history = store.load_json(paths.HISTORY_FILE, [])
+        self._repair_history()
         self.watched = store.load_json(paths.WATCHED_FILE, [])
         self.events = queue.Queue()
         self.calls = queue.Queue()
@@ -104,8 +105,13 @@ class App(BaseTk):
 
         theme.apply(self)
         self.title(f"{APP_NAME}  {VERSION}")
-        self.geometry(self.settings.get("geometry") or "1100x760")
-        self.minsize(900, 620)
+        geo = self.settings.get("geometry") or "1100x760"
+        if geo == "1100x760":  # default size: grow with the screen zoom
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            geo = f"{min(theme.px(1100), int(sw * 0.92))}x{min(theme.px(760), int(sh * 0.88))}"
+        self.geometry(geo)
+        self.minsize(min(theme.px(900), int(self.winfo_screenwidth() * 0.8)),
+                     min(theme.px(620), int(self.winfo_screenheight() * 0.8)))
         self._set_icon()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
@@ -253,7 +259,7 @@ class App(BaseTk):
         info.grid(row=2, column=0, sticky="ew")
         self.info_lbl = ttk.Label(info, text="Tip: press “Analyze link” to see all formats or pick videos "
                                   "from a playlist. “Add to queue” skips this and uses your options.",
-                                  style="Muted.TLabel", wraplength=1000)
+                                  style="Muted.TLabel", wraplength=theme.px(1000))
         self.info_lbl.pack(anchor="w")
         self.fmt_lbl = ttk.Label(info, text="", foreground=theme.WARN)
         self.fmt_lbl.pack(anchor="w")
@@ -265,9 +271,9 @@ class App(BaseTk):
 
         # format picker
         self.fmt_frame = ttk.Frame(self.area)
-        cols = ("id", "ext", "res", "fps", "vcodec", "acodec", "size", "tbr", "kind", "note")
-        heads = ("ID", "Ext", "Resolution", "FPS", "Video codec", "Audio codec", "Size", "Bitrate", "Type", "Note")
-        widths = (70, 55, 110, 45, 90, 90, 90, 70, 90, 200)
+        cols = ("ext", "res", "fps", "vcodec", "acodec", "size", "tbr", "kind", "note")
+        heads = ("Ext", "Resolution", "FPS", "Video codec", "Audio codec", "Size", "Bitrate", "Type", "Note")
+        widths = (55, 110, 45, 90, 90, 90, 70, 90, 200)
         f, self.fmt_tree = theme.tree_with_scroll(self.fmt_frame, cols, heads, widths, height=12)
         f.pack(fill="both", expand=True)
         self.fmt_tree.bind("<Double-1>", lambda e: self.use_selected_format())
@@ -370,7 +376,7 @@ class App(BaseTk):
         ttk.Label(g, text="Categories").grid(row=3, column=0, sticky="w", **pad)
         ttk.Entry(g, textvariable=self.ov["sb_cats"], width=34).grid(row=3, column=1, sticky="w", **pad)
         ttk.Label(g, text="sponsor, intro, outro, selfpromo, preview, filler, interaction, music_offtopic, all",
-                  style="Muted.TLabel", wraplength=320).grid(row=4, column=0, columnspan=2, sticky="w", padx=8)
+                  style="Muted.TLabel", wraplength=theme.px(320)).grid(row=4, column=0, columnspan=2, sticky="w", padx=8)
 
         g = group("Files & folders", 4, 0, 2)
         ttk.Label(g, text="Save to").grid(row=0, column=0, sticky="w", **pad)
@@ -425,6 +431,7 @@ class App(BaseTk):
         ttk.Button(bar, text="■ Stop all", command=self.stop_all).pack(side="left", padx=4)
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
         for text, fn in (("Pause", self.q_pause), ("Resume", self.q_resume), ("Retry", self.q_retry),
+                         ("Download again", self.q_again),
                          ("Remove", self.q_remove), ("▲", self.q_up), ("▼", self.q_down)):
             ttk.Button(bar, text=text, command=fn, width=len(text) + 3 if len(text) > 1 else 3).pack(side="left", padx=2)
         bar2 = ttk.Frame(t)
@@ -437,13 +444,17 @@ class App(BaseTk):
 
         cols = ("title", "status", "progress", "speed", "eta", "size", "type")
         heads = ("Title", "Status", "Progress", "Speed", "ETA", "Size", "Type")
-        f, self.q_tree = theme.tree_with_scroll(t, cols, heads, (380, 130, 170, 90, 70, 90, 120), height=18)
+        f, self.q_tree = theme.tree_with_scroll(t, cols, heads, (380, 130, 170, 100, 70, 100, 120), height=18)
+        # room for the longest values these columns show
+        theme.fit_columns(self.q_tree, [("", "Downloading 10/10", self._bar(100), "999.99MiB/s", "00:00:00",
+                                         "9999.99MiB", "Video 1080p · custom")])
         f.pack(fill="both", expand=True)
         self.q_tree.bind("<Double-1>", lambda e: self.q_open_file())
         self.q_tree.bind("<Button-3>", self._q_menu)
         self.q_tree.bind("<Delete>", lambda e: self.q_remove())
         self.q_menu = tk.Menu(self, tearoff=False)
         for text, fn in (("Pause", self.q_pause), ("Resume", self.q_resume), ("Retry", self.q_retry),
+                         ("Download again", self.q_again),
                          ("Move up", self.q_up), ("Move down", self.q_down), (None, None),
                          ("Open folder", self.q_open_folder), ("Open file", self.q_open_file),
                          ("Copy link", self.q_copy), ("Show log", self.q_log), (None, None),
@@ -487,7 +498,7 @@ class App(BaseTk):
         t = self.tab_h
         bar = ttk.Frame(t)
         bar.pack(fill="x", pady=(0, 6))
-        for text, fn in (("Retry selected", self.h_retry), ("Retry all failed", self.h_retry_failed),
+        for text, fn in (("Download again", self.h_retry), ("Retry all failed", self.h_retry_failed),
                          ("Open folder", self.h_open_folder), ("Open file", self.h_open_file),
                          ("Copy link", self.h_copy), ("Remove", self.h_remove)):
             ttk.Button(bar, text=text, command=fn).pack(side="left", padx=3)
@@ -511,8 +522,8 @@ class App(BaseTk):
         f = ttk.Frame(t)
         f.pack(fill="both", expand=True)
         self.log_text = theme.text_widget(f, wrap="none", font=theme.MONO, state="disabled")
-        vs = ttk.Scrollbar(f, orient="vertical", command=self.log_text.yview)
-        hs = ttk.Scrollbar(f, orient="horizontal", command=self.log_text.xview)
+        vs = theme.AutoScrollbar(f, orient="vertical", command=self.log_text.yview)
+        hs = theme.AutoScrollbar(f, orient="horizontal", command=self.log_text.xview)
         self.log_text.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
         self.log_text.grid(row=0, column=0, sticky="nsew")
         vs.grid(row=0, column=1, sticky="ns")
@@ -609,6 +620,9 @@ class App(BaseTk):
         ttk.Label(g, text="App folder").grid(row=1, column=0, sticky="w", **pad)
         ttk.Label(g, text=paths.APP, style="Muted.TLabel").grid(row=1, column=1, sticky="w", **pad)
         ttk.Button(g, text="Open", command=lambda: open_path(paths.APP)).grid(row=1, column=2, **pad)
+        if paths.IS_WIN and paths.FROZEN:
+            ttk.Button(g, text="Create Desktop and Start menu shortcuts", command=self.make_shortcuts
+                       ).grid(row=2, column=1, sticky="w", **pad)
 
         g = group("Engine & tools", 1, 0)
         ttk.Label(g, text="Engine").grid(row=0, column=0, sticky="w", **pad)
@@ -617,14 +631,14 @@ class App(BaseTk):
         ttk.Label(g, text="yt-dlp channel").grid(row=1, column=0, sticky="w", **pad)
         ttk.Combobox(g, textvariable=var("channel"), values=["stable", "nightly"], state="readonly",
                      width=14).grid(row=1, column=1, sticky="w", **pad)
-        self.ver_lbl = ttk.Label(g, text="Versions: checking…", style="Muted.TLabel", wraplength=420)
+        self.ver_lbl = ttk.Label(g, text="Versions: checking…", style="Muted.TLabel", wraplength=theme.px(420))
         self.ver_lbl.grid(row=2, column=0, columnspan=2, sticky="w", **pad)
         bf = ttk.Frame(g)
         bf.grid(row=3, column=0, columnspan=2, sticky="w", pady=4)
         ttk.Button(bf, text="Check for updates now", command=lambda: self.run_updates(force=False)).pack(side="left", padx=3)
         ttk.Button(bf, text="Reinstall tools", command=lambda: self.run_updates(force=True)).pack(side="left", padx=3)
         ttk.Label(g, text="youtube-dl is the original project; yt-dlp supports more sites and all options here.",
-                  style="Muted.TLabel", wraplength=420).grid(row=4, column=0, columnspan=2, sticky="w", **pad)
+                  style="Muted.TLabel", wraplength=theme.px(420)).grid(row=4, column=0, columnspan=2, sticky="w", **pad)
         self.svars["engine"].trace_add("write", lambda *a: self._engine_changed())
 
         g = group("At startup", 1, 1)
@@ -657,7 +671,7 @@ class App(BaseTk):
         ttk.Combobox(g, textvariable=var("cookies_browser"), values=BROWSERS, state="readonly", width=14
                      ).grid(row=0, column=1, sticky="w", **pad)
         ttk.Label(g, text="For age-restricted or members-only videos. Firefox works best; "
-                  "close Chrome/Edge first if they fail.", style="Muted.TLabel", wraplength=380
+                  "close Chrome/Edge first if they fail.", style="Muted.TLabel", wraplength=theme.px(380)
                   ).grid(row=1, column=0, columnspan=2, sticky="w", padx=8)
         ttk.Label(g, text="Proxy").grid(row=2, column=0, sticky="w", **pad)
         ttk.Entry(g, textvariable=var("proxy"), width=30).grid(row=2, column=1, sticky="w", **pad)
@@ -669,6 +683,14 @@ class App(BaseTk):
                         ).grid(row=0, column=0, sticky="w", **pad)
         ttk.Label(g, text=f"yt-dl-vr {VERSION}  ·  settings file: {paths.SETTINGS_FILE}",
                   style="Muted.TLabel").grid(row=1, column=0, sticky="w", **pad)
+
+    def make_shortcuts(self):
+        ok = create_shortcuts(sys.executable, True, True)
+        if ok:
+            self.status("✔️ Shortcuts created on the Desktop and in the Start menu.")
+        else:
+            messagebox.showwarning(APP_NAME, "Could not create the shortcuts. See the Log tab.")
+            self.app_log("❌ Shortcut creation failed.")
 
     def _engine_changed(self):
         if self.settings.get("engine") == "youtube-dl" and not engine.tool_path("youtube-dl"):
@@ -847,16 +869,17 @@ class App(BaseTk):
             self.fmt_tree.delete(*self.fmt_tree.get_children())
             for i, r in enumerate(rows):
                 self.fmt_tree.insert("", "end", iid=r["id"], tags=("odd",) if i % 2 else (),
-                                     values=(r["id"], r["ext"], r["res"], r["fps"], r["vcodec"], r["acodec"],
+                                     values=(r["ext"], r["res"], r["fps"], r["vcodec"], r["acodec"],
                                              r["size"], r["tbr"], r["kind"], r["note"]))
             self._fmt_rows = {r["id"]: r for r in rows}
+            theme.fit_columns(self.fmt_tree, grow_only=False)
             best_h = max([r["height"] for r in rows] or [0])
             parts = [info.get("title", ""), info.get("uploader") or info.get("channel") or "",
                      engine.human_duration(info.get("duration")), f"{len(rows)} formats",
                      f"best: {best_h}p" if best_h else ""]
             self.info_lbl.configure(text="  ·  ".join(p for p in parts if p))
-            self.fmt_lbl.configure(text="Format: Auto (from Options)")
             self._show_area("fmt")
+            self.clear_format()
         self.status("✔️ Link analyzed.")
 
     def use_selected_format(self):
@@ -887,9 +910,33 @@ class App(BaseTk):
         self.fmt_lbl.configure(text=f"Format: {spec}  ({label})")
 
     def clear_format(self):
+        """Back to Auto, and show in the list which rows Auto will download."""
         if self.analysis:
             self.analysis["format"] = ""
         self.fmt_lbl.configure(text="Format: Auto (from Options)")
+        a = self.analysis
+        if not a or engine.is_playlist_info(a["info"]) or not getattr(self, "_fmt_rows", None):
+            return
+        info, opts, settings = a["info"], self.get_options(), dict(self.settings)
+
+        def work():
+            ids = engine.auto_format_ids(info, opts, settings)
+            self.call_soon(self._show_auto_format, a, ids)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_auto_format(self, a, ids):
+        if a is not self.analysis or a.get("format"):
+            return  # another link, or the user already picked a format
+        ids = [i for i in ids if i in self._fmt_rows]
+        if not ids:
+            return
+        self.fmt_tree.selection_set(ids)
+        self.fmt_tree.see(ids[0])
+        parts = []
+        for i in ids:
+            r = self._fmt_rows[i]
+            parts.append(f"{r['res']} {r['vcodec']}".strip() if r["kind"] != "audio" else f"{r['acodec']} audio")
+        self.fmt_lbl.configure(text=f"Format: Auto (from Options)  →  {' + '.join(parts)}  (highlighted below)")
 
     def preview_name(self):
         opts = self.get_options()
@@ -1023,6 +1070,7 @@ class App(BaseTk):
         self.q_tree.delete(*self.q_tree.get_children())
         for i, it in enumerate(self.items):
             self.q_tree.insert("", "end", iid=it["id"], values=self._q_values(it), tags=self._q_tag(it, i))
+        theme.fit_columns(self.q_tree)
         keep = [s for s in sel if self.q_tree.exists(s)]
         if keep:
             self.q_tree.selection_set(keep)
@@ -1031,7 +1079,9 @@ class App(BaseTk):
     def _update_row(self, it):
         if self.q_tree.exists(it["id"]):
             i = self.items.index(it) if it in self.items else 0
-            self.q_tree.item(it["id"], values=self._q_values(it), tags=self._q_tag(it, i))
+            values = self._q_values(it)
+            self.q_tree.item(it["id"], values=values, tags=self._q_tag(it, i))
+            theme.fit_columns(self.q_tree, [values])
         self._update_counts()
 
     def _update_counts(self):
@@ -1092,7 +1142,7 @@ class App(BaseTk):
                 self.finished_this_run = 0
 
     def _start_item(self, it):
-        it.update(status="downloading", pct=0.0, speed="", eta="", error="", note="")
+        it.update(status="downloading", pct=0.0, speed="", eta="", error="", note="", already=False)
         it["log"] = []
         settings = dict(self.settings)
         job = engine.Job(it, settings, self.events)
@@ -1109,8 +1159,9 @@ class App(BaseTk):
             it.setdefault("log", []).append(text)
             if len(it["log"]) > 800:
                 it["log"] = it["log"][-600:]
-            if "has already been recorded in the archive" in text:
-                it["note"] = "Already downloaded (archive)"
+            if "has already been recorded in the archive" in text or "has already been downloaded" in text:
+                it["note"] = "Already downloaded"
+                it["already"] = True
             self.log(f"[{it['title'][:40]}] {text}")
         elif kind == "progress":
             if data.get("pct") is not None:
@@ -1185,14 +1236,30 @@ class App(BaseTk):
         self.schedule()
 
     def q_retry(self):
+        """Try again a download that failed or was stopped."""
         for it in self._selected():
-            if it["status"] in ("failed", "done", "paused", "stopped"):
-                if it["status"] == "done":
-                    it["ignore_archive"] = True
+            if it["status"] in ("failed", "paused", "stopped"):
                 it.update(status="queued", pct=0.0, error="", note="")
                 self._update_row(it)
         self.running = True
         self.schedule()
+
+    def q_again(self):
+        """Download again, even if it was downloaded before (also overwrites the file)."""
+        n = 0
+        for it in self._selected():
+            if it["id"] in self.jobs:
+                continue
+            it["ignore_archive"] = True
+            it["force"] = True
+            it.update(status="queued", pct=0.0, error="", note="", already=False)
+            self._update_row(it)
+            n += 1
+        if n:
+            self.running = True
+            self.schedule()
+        else:
+            self.status("Select a finished, failed or stopped item first.")
 
     def q_remove(self):
         sel = self._selected()
@@ -1279,6 +1346,27 @@ class App(BaseTk):
         self.save_soon()
 
     # ================================================================ history
+    def _repair_history(self):
+        """Older versions read accented names wrongly ("Associa��o").
+        Find the real file on disk and fix the entry."""
+        import glob
+        changed = False
+        for h in self.history:
+            f = h.get("file") or ""
+            if "\ufffd" not in f:
+                continue
+            pattern = glob.escape(f).replace("\ufffd", "?")
+            # one wrong byte per accented letter, but the real letter may be 1 char: try both
+            hits = glob.glob(pattern) or glob.glob(re.sub(r"\?+", "?", pattern))
+            if len(hits) == 1:
+                h["file"] = hits[0]
+                h["files"] = [hits[0]]
+                if "\ufffd" in (h.get("title") or ""):
+                    h["title"] = os.path.splitext(os.path.basename(hits[0]))[0]
+                changed = True
+        if changed:
+            store.save_json(paths.HISTORY_FILE, self.history[-2000:])
+
     def refresh_history(self):
         self.h_tree.delete(*self.h_tree.get_children())
         for i, h in enumerate(reversed(self.history[-2000:])):
@@ -1300,6 +1388,7 @@ class App(BaseTk):
                                h.get("playlist_items", ""), h.get("format", ""), h.get("count", 0))
             if h["status"] == "done":
                 it["ignore_archive"] = True
+                it["force"] = True
             items.append(it)
         self.add_items(items)
         if items:
@@ -1503,6 +1592,8 @@ class App(BaseTk):
 
     # ================================================================ updates
     def _startup(self):
+        threading.Thread(target=updater.cleanup_after_update,
+                         args=(lambda t: self.call_soon(self.app_log, t),), daemon=True).start()
         for it in self.items:
             if it["status"] in ("downloading", "starting", "pausing"):
                 it["status"] = "queued"
@@ -1531,8 +1622,8 @@ class App(BaseTk):
                         version, url = upd
                         log(f"Updating yt-dl-vr to {version}…")
                         try:
-                            updater.apply_app_update(url, progress, log)
-                            self.call_soon(self._quit_for_update)
+                            restart = updater.apply_app_update(url, progress, log)
+                            self.call_soon(self._quit_for_update, restart)
                             return
                         except Exception as e:  # noqa: BLE001
                             log(f"❌ App update failed ({e}).")
@@ -1592,8 +1683,14 @@ class App(BaseTk):
                 text=f"yt-dl-vr {VERSION}  ·  yt-dlp {v1}  ·  youtube-dl {v2}  ·  ffmpeg {ff}"))
         threading.Thread(target=work, daemon=True).start()
 
-    def _quit_for_update(self):
+    def _quit_for_update(self, restart=None):
         self.save_all()
+        self._flush_log_file()
+        if restart:
+            try:
+                updater.start_detached(restart)
+            except OSError as e:
+                self.app_log(f"❌ Could not restart ({e}). Please open yt-dl-vr again.")
         self.destroy()
         os._exit(0)
 
@@ -1666,16 +1763,26 @@ def first_run():
         dest_exe = sys.executable if paths.FROZEN else ""
         paths.ensure_dirs()
         store.save_json(paths.SETTINGS_FILE, settings)
-    if paths.IS_WIN and paths.FROZEN:
-        if r["desktop"]:
-            updater.make_shortcut(os.path.join(updater.special_folder("Desktop"), "yt-dl-vr.lnk"), dest_exe)
-        if r["startmenu"]:
-            updater.make_shortcut(os.path.join(updater.special_folder("Programs"), "yt-dl-vr.lnk"), dest_exe)
+    if paths.IS_WIN and paths.FROZEN and (r["desktop"] or r["startmenu"]):
+        if not create_shortcuts(dest_exe, r["desktop"], r["startmenu"]):
+            messagebox.showwarning(APP_NAME, "yt-dl-vr is installed, but the shortcut could not be created.\n"
+                                   "Open the app from its folder, then Settings > Create shortcuts:\n"
+                                   f"{dest_exe}", parent=root)
     root.destroy()
     if paths.FROZEN and not same:
-        subprocess.Popen([dest_exe], cwd=target, creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+        updater.start_detached(dest_exe)
         return False
     return True
+
+
+def create_shortcuts(exe, desktop=True, startmenu=True):
+    """Desktop / Start menu shortcuts to exe. True if all asked for exist."""
+    ok = True
+    if desktop:
+        ok &= updater.make_shortcut(os.path.join(updater.special_folder("Desktop"), "yt-dl-vr.lnk"), exe)
+    if startmenu:
+        ok &= updater.make_shortcut(os.path.join(updater.special_folder("Programs"), "yt-dl-vr.lnk"), exe)
+    return bool(ok)
 
 
 def run():
@@ -1689,6 +1796,8 @@ def run():
                 ctypes.windll.user32.SetProcessDPIAware()
         except Exception:  # noqa: BLE001
             pass
+    if updater.promote_new_exe():
+        return  # an unfinished update: the real yt-dl-vr.exe was started instead
     if not os.path.isfile(paths.SETTINGS_FILE) or "--setup" in sys.argv:
         if not first_run():
             return
