@@ -1,9 +1,9 @@
 """Dialogs and the check-list widget."""
 import os
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
-from . import theme
+from . import paths, theme
 
 CHECK, UNCHECK = "☑", "☐"
 
@@ -219,6 +219,10 @@ class SetupDialog(Dialog):
 
     def __init__(self, parent, app_folder, download_dir, is_win):
         super().__init__(parent, "Welcome to yt-dl-vr", width=640)
+        if paths.FROZEN and paths.IS_WIN:
+            # Per-user programs folder: never needs administrator rights.
+            base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+            app_folder = os.path.join(base, "Programs", "yt-dl-vr")
         ttk.Label(self.body, text="Welcome to yt-dl-vr", style="Title.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
         ttk.Label(self.body, wraplength=600, style="Muted.TLabel", text=(
             "Choose a folder for the app. yt-dl-vr copies itself there and keeps all its files "
@@ -246,8 +250,30 @@ class SetupDialog(Dialog):
         if d:
             var.set(os.path.normpath(d))
 
+    @staticmethod
+    def _writable(folder):
+        try:
+            os.makedirs(folder, exist_ok=True)
+            test = os.path.join(folder, ".yt-dl-vr-write-test")
+            with open(test, "w") as f:
+                f.write("ok")
+            os.remove(test)
+            return True
+        except OSError:
+            return False
+
     def ok(self):
-        self.result = {"app": os.path.normpath(self.app_var.get().strip()),
-                       "download": os.path.normpath(self.dl_var.get().strip()),
+        app = os.path.normpath(self.app_var.get().strip())
+        if os.path.basename(app).lower() != "yt-dl-vr":
+            app = os.path.join(app, "yt-dl-vr")  # always its own folder
+        dl = os.path.normpath(self.dl_var.get().strip())
+        for label, folder in (("app folder", app), ("downloads folder", dl)):
+            if not self._writable(folder):
+                messagebox.showwarning(
+                    "yt-dl-vr", f"Can't save files in the {label}:\n{folder}\n\n"
+                    "Windows protects this place (for example Program Files).\n"
+                    "Please choose another folder, such as one inside your user folder.", parent=self)
+                return
+        self.result = {"app": app, "download": dl,
                        "desktop": self.desk_var.get(), "startmenu": self.start_var.get()}
         self.destroy()
