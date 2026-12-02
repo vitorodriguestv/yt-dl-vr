@@ -1,3 +1,0 @@
-# Only needed to build or run from source. The finished exe needs nothing.
-pyinstaller
-tkinterdnd2
