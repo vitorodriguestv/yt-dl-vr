@@ -33,10 +33,10 @@ DEFAULT_OPTIONS = {
 
 
 def _default_download_dir():
-    preferred = r"G:\Vitor\Documentos\Desktops\yt-dl"
+    preferred = r"G:\Vitor\Documentos\Desktops\yt-dl-vr"
     if paths.IS_WIN and os.path.isdir("G:\\"):
         return preferred
-    return os.path.join(os.path.expanduser("~"), "Downloads", "yt-dl")
+    return os.path.join(os.path.expanduser("~"), "Downloads", "yt-dl-vr")
 
 
 DEFAULT_SETTINGS = {

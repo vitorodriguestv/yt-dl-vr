@@ -156,13 +156,94 @@ def _ps_quote(s):
     return "'" + s.replace("'", "''") + "'"
 
 
+NEW_EXE = "yt-dl-vr.new.exe"
+OLD_EXE = "yt-dl-vr.old.exe"
+
+
+def fresh_env():
+    """Environment for starting another copy of the app as a separate program."""
+    env = dict(os.environ)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    for k in list(env):
+        if k.startswith("_PYI") or k == "_MEIPASS2":
+            env.pop(k, None)
+    return env
+
+
+def start_detached(exe):
+    flags = (getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) if paths.IS_WIN else 0
+    subprocess.Popen([exe], cwd=os.path.dirname(exe), env=fresh_env(), close_fds=True, creationflags=flags)
+
+
 def apply_app_update(url, progress, log):
-    """Download the new exe and start a helper that swaps it in after we exit."""
+    """Download the new exe and swap it in.
+
+    Windows lets a running exe be renamed (not replaced), so: rename ourselves
+    to yt-dl-vr.old.exe, move the new file into place, start it and quit. The
+    new copy deletes the old file at its next start. If the rename is refused,
+    fall back to a helper that waits for us to exit.
+    Returns the exe to start after saving and quitting, or None when the
+    helper will start it.
+    """
     me = sys.executable
-    new = os.path.join(paths.APP, "yt-dl-vr.new.exe")
+    new = os.path.join(paths.APP, NEW_EXE)
+    old = os.path.join(paths.APP, OLD_EXE)
     download(url, new, progress, "yt-dl-vr")
     log("Restarting to finish the update…")
-    run_swap_script(new, me)
+    try:
+        if os.path.exists(old):
+            os.remove(old)
+        os.replace(me, old)
+    except OSError:
+        run_swap_script(new, me)
+        return None
+    try:
+        os.replace(new, me)
+    except OSError:
+        os.replace(old, me)  # put ourselves back
+        raise
+    return me
+
+
+def cleanup_after_update(log=None):
+    """Remove files left by an update. Runs at start; retries while the old copy exits."""
+    if not (paths.FROZEN and paths.IS_WIN):
+        return
+    me = os.path.normcase(os.path.abspath(sys.executable))
+    for name in (OLD_EXE, NEW_EXE, NEW_EXE + ".part"):
+        f = os.path.join(paths.APP, name)
+        if os.path.normcase(os.path.abspath(f)) == me or not os.path.exists(f):
+            continue
+        for _ in range(30):
+            try:
+                os.remove(f)
+                if log:
+                    log(f"Removed leftover {name}.")
+                break
+            except OSError:
+                time.sleep(1)
+
+
+def promote_new_exe():
+    """If this copy is yt-dl-vr.new.exe (an update that was not finished),
+    make it the real yt-dl-vr.exe and start that instead. Returns True to quit."""
+    if not (paths.FROZEN and paths.IS_WIN):
+        return False
+    me = os.path.abspath(sys.executable)
+    if os.path.basename(me).lower() != NEW_EXE:
+        return False
+    target = os.path.join(os.path.dirname(me), paths.EXE_NAME)
+    old = os.path.join(os.path.dirname(me), OLD_EXE)
+    try:
+        if os.path.exists(target):
+            if os.path.exists(old):
+                os.remove(old)
+            os.replace(target, old)
+        shutil.copy2(me, target)
+    except OSError:
+        return False  # keep running as we are
+    start_detached(target)
+    return True
 
 
 def run_swap_script(src, dest, copy=False):
@@ -177,8 +258,11 @@ def run_swap_script(src, dest, copy=False):
     for pid in pids:
         lines.append(f"Wait-Process -Id {pid} -Timeout 60")
     lines += [
+        # also wait for any other copy still running from the same file
+        f"Get-Process | Where-Object {{ $_.Path -eq {_ps_quote(dest)} }} | Wait-Process -Timeout 60",
         "Start-Sleep -Milliseconds 700",
-        f"for ($i = 0; $i -lt 20; $i++) {{ try {{ {op} -LiteralPath {_ps_quote(src)} -Destination {_ps_quote(dest)} -Force -ErrorAction Stop; break }} catch {{ Start-Sleep -Milliseconds 500 }} }}",
+        f"for ($i = 0; $i -lt 60; $i++) {{ try {{ {op} -LiteralPath {_ps_quote(src)} -Destination {_ps_quote(dest)} -Force -ErrorAction Stop; break }} catch {{ Start-Sleep -Milliseconds 1000 }} }}",
+        "$env:PYINSTALLER_RESET_ENVIRONMENT = '1'",
         f"Start-Process -FilePath {_ps_quote(dest)} -WorkingDirectory {_ps_quote(os.path.dirname(dest))}",
         "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path",
     ]
@@ -189,27 +273,54 @@ def run_swap_script(src, dest, copy=False):
 
 
 def make_shortcut(link_path, target, icon=None):
-    ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut({_ps_quote(link_path)});"
-          f"$s.TargetPath={_ps_quote(target)};$s.WorkingDirectory={_ps_quote(os.path.dirname(target))};"
-          f"$s.IconLocation={_ps_quote((icon or target) + ',0')};$s.Save()")
-    subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-                   capture_output=True, creationflags=NO_WINDOW)
+    """Create a Windows shortcut. Returns True if the .lnk file exists afterwards.
+
+    The script goes into a UTF-8 file (not the command line), so paths with
+    accents (ç, ã, í …) survive.
+    """
+    lines = [
+        "$ErrorActionPreference = 'Stop'",
+        f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut({_ps_quote(link_path)})",
+        f"$s.TargetPath = {_ps_quote(target)}",
+        f"$s.WorkingDirectory = {_ps_quote(os.path.dirname(target))}",
+        f"$s.IconLocation = {_ps_quote((icon or target) + ',0')}",
+        "$s.Save()",
+    ]
+    script = os.path.join(tempfile.gettempdir(), f"ytdlvr-lnk-{os.getpid()}.ps1")
+    try:
+        os.makedirs(os.path.dirname(link_path), exist_ok=True)
+        with open(script, "w", encoding="utf-8-sig") as f:
+            f.write("\r\n".join(lines))
+        subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script],
+                       capture_output=True, timeout=60, creationflags=NO_WINDOW)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        try:
+            os.remove(script)
+        except OSError:
+            pass
+    return os.path.isfile(link_path)
 
 
 def special_folder(name):
-    """Desktop / Programs (Start menu) folder."""
-    if name == "Desktop":
-        ps = "[Environment]::GetFolderPath('Desktop')"
-    else:
-        ps = "[Environment]::GetFolderPath('Programs')"
-    try:
-        p = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True,
-                           timeout=30, creationflags=NO_WINDOW)
-        out = p.stdout.decode(errors="replace").strip()
-        if out:
-            return out
-    except Exception:  # noqa: BLE001
-        pass
+    """Desktop or Programs (Start menu) folder, read straight from Windows.
+
+    Uses the Windows API, not PowerShell output, so accented and OneDrive
+    paths come back right.
+    """
+    csidl = {"Desktop": 0x0010, "Programs": 0x0002}.get(name, 0x0010)
+    if paths.IS_WIN:
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(32768)
+            if ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buf) == 0 and buf.value:
+                return buf.value
+        except Exception:  # noqa: BLE001
+            pass
+    if name == "Programs":
+        return os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"),
+                            "Microsoft", "Windows", "Start Menu", "Programs")
     return os.path.join(os.path.expanduser("~"), "Desktop")
 
 
